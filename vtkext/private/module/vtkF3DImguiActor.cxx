@@ -426,6 +426,8 @@ struct vtkF3DImguiActor::Internals
   SearchMode CurrentSearchMode = SearchMode::Description;
   bool SearchFocusRequested = false;
   float CheatSheetWidth = 0.f;
+  // Never shrinks, so the layout stays stable while values change under the mouse
+  float CheatSheetValueWidth = 0.f;
   std::map<std::string, ImFont*> ExtraFonts;
   std::string ClipboardText;
 };
@@ -941,7 +943,7 @@ void vtkF3DImguiActor::RenderHDRIFileName()
 }
 
 //----------------------------------------------------------------------------
-void vtkF3DImguiActor::RenderCheatSheet()
+void vtkF3DImguiActor::RenderCheatSheet(vtkOpenGLRenderWindow* renWin)
 {
   const ImGuiViewport* viewport = ImGui::GetMainViewport();
 
@@ -949,6 +951,25 @@ void vtkF3DImguiActor::RenderCheatSheet()
   constexpr float padding = 16.f;
   const float plusWidth = ImGui::CalcTextSize("+").x;
   const float spacingX = ImGui::GetStyle().ItemSpacing.x;
+  const float toggleHeight = ImGui::GetTextLineHeight();
+  const float toggleWidth = toggleHeight * 1.8f;
+  // Nerd Font (codicon) refresh symbol, shown in front of cyclic values
+  const char* cycleIcon = "\ueb37";
+  const float cycleIconWidth = ImGui::CalcTextSize(cycleIcon).x;
+  const float cycleIconGap = margin;
+  // Nerd Font (codicon) play symbol, shown for bindings without a value
+  const char* runIcon = "\uea9c";
+  const float runIconWidth = ImGui::CalcTextSize(runIcon).x;
+
+  // Binding clicks are buffered by the interactor, they are never processed during this frame
+  auto triggerBinding = [renWin](const std::string& bind)
+  {
+    if (vtkRenderWindowInteractor* interactor = renWin->GetInteractor())
+    {
+      interactor->InvokeEvent(
+        vtkF3DUserEvents::CheatSheetBindingEvent, const_cast<char*>(bind.c_str()));
+    }
+  };
 
   auto caseInsensitiveContains = [](const std::string& haystack, const std::string& needle)
   {
@@ -981,7 +1002,7 @@ void vtkF3DImguiActor::RenderCheatSheet()
   // Use to create all rect with same size
   float maxBindingTextWidth = 0.f;
   float maxDescTextWidth = 0.f;
-  float maxValueTextWidth = 0.f;
+  float maxValueTextWidth = this->Pimpl->CheatSheetValueWidth;
 
   const float searchBarHeight =
     ImGui::GetTextLineHeightWithSpacing() * 2.f + ImGui::GetStyle().ItemSpacing.y;
@@ -1010,14 +1031,26 @@ void vtkF3DImguiActor::RenderCheatSheet()
       const ImVec2 descriptionLineSize = ImGui::CalcTextSize(desc.c_str());
       maxDescTextWidth = std::max(maxDescTextWidth, descriptionLineSize.x);
 
-      const std::string cyclingValue = "< " + val + " >";
-      const ImVec2 valueLineSize = ImGui::CalcTextSize(cyclingValue.c_str());
-      maxValueTextWidth = std::max(maxValueTextWidth, valueLineSize.x);
+      float valueWidth = ImGui::CalcTextSize(val.c_str()).x;
+      if (type == CheatSheetBindingType::CYCLIC)
+      {
+        valueWidth += cycleIconWidth + cycleIconGap;
+      }
+      else if (type == CheatSheetBindingType::TOGGLE)
+      {
+        valueWidth = toggleWidth;
+      }
+      else if (type == CheatSheetBindingType::OTHER && val.empty())
+      {
+        valueWidth = runIconWidth;
+      }
+      maxValueTextWidth = std::max(maxValueTextWidth, valueWidth);
 
       this->Pimpl->CheatSheetWidth = maxBindingTextWidth + maxDescTextWidth + maxValueTextWidth;
     }
   }
 
+  this->Pimpl->CheatSheetValueWidth = maxValueTextWidth;
   this->Pimpl->CheatSheetWidth += ImGui::GetStyle().ScrollbarSize + 4.f * padding;
   textHeight += 2.f * ImGui::GetStyle().WindowPadding.y;
 
@@ -1065,6 +1098,7 @@ void vtkF3DImguiActor::RenderCheatSheet()
     this->Pimpl->SearchFocusRequested = true;
   }
 
+  int rowId = 0;
   for (const auto& [group, list] : this->CheatSheet)
   {
     bool groupHasMatch = false;
@@ -1111,16 +1145,118 @@ void vtkF3DImguiActor::RenderCheatSheet()
       }
 
       ImGui::TableNextRow(ImGuiTableRowFlags_None, ImGui::GetTextLineHeightWithSpacing() + margin);
+      ImGui::PushID(rowId++);
+      bool clicked = false;
 
       ImGui::TableNextColumn();
       ImGui::TextColored(descTextColor, "%s", desc.c_str());
 
       ImGui::TableNextColumn();
+      const ImVec2 cellPos = ImGui::GetCursorScreenPos();
+      const float lineHeight = ImGui::GetTextLineHeight();
+      ImDrawList* cellDrawList = ImGui::GetWindowDrawList();
       if (type == CheatSheetBindingType::CYCLIC)
       {
-        ImGui::TextColored(valueTextColor, "< %s >", val.c_str());
+        // The icon and the value form a button cycling to the next value.
+        // They are left aligned so the button never moves when the value changes.
+        const float valueWidth = cycleIconWidth + cycleIconGap + ImGui::CalcTextSize(val.c_str()).x;
+        const float valuePad = margin * 0.5f;
+        const ImVec2 valueMin(cellPos.x - valuePad, cellPos.y - valuePad);
+        const ImVec2 valueMax(cellPos.x + valueWidth + valuePad, cellPos.y + lineHeight + valuePad);
+
+        ImGui::SetCursorScreenPos(valueMin);
+        clicked = ImGui::InvisibleButton(
+          "##cycle", ImVec2(valueMax.x - valueMin.x, valueMax.y - valueMin.y));
+        const bool valueHovered = ImGui::IsItemHovered();
+        if (valueHovered)
+        {
+          cellDrawList->AddRectFilled(
+            valueMin, valueMax, ImColor(F3DStyle::imgui::GetMidColor()), valuePad);
+        }
+
+        const ImVec4 cyclicColor = valueHovered ? ::ColorToImVec4(this->FontColor) : valueTextColor;
+        ImGui::SetCursorScreenPos(cellPos);
+        ImGui::TextColored(cyclicColor, "%s", cycleIcon);
+        ImGui::SetCursorScreenPos(ImVec2(cellPos.x + cycleIconWidth + cycleIconGap, cellPos.y));
+        ImGui::TextColored(cyclicColor, "%s", val.c_str());
       }
-      else if (type == CheatSheetBindingType::NUMERICAL || type == CheatSheetBindingType::OTHER)
+      else if (type == CheatSheetBindingType::TOGGLE)
+      {
+        // Switch with a knob on the right when ON, on the left when OFF and centered when unset
+        clicked = ImGui::InvisibleButton("##toggle", ImVec2(toggleWidth, toggleHeight));
+        const bool switchHovered = ImGui::IsItemHovered();
+        const ImVec2 switchMax(cellPos.x + toggleWidth, cellPos.y + toggleHeight);
+        const float radius = toggleHeight * 0.5f;
+        const float knobRadius = radius - 3.f;
+
+        float knobX = cellPos.x + radius;
+        if (val == "ON")
+        {
+          knobX = switchMax.x - radius;
+        }
+        else if (val != "OFF")
+        {
+          knobX = cellPos.x + toggleWidth * 0.5f;
+        }
+
+        const ImVec4 trackColor =
+          val == "ON" ? F3DStyle::imgui::GetWarningColor() : F3DStyle::imgui::GetMidColor();
+        const ImVec4 knobColor =
+          val == "ON" ? F3DStyle::imgui::GetBackgroundColor() : ::ColorToImVec4(this->FontColor);
+        cellDrawList->AddRectFilled(cellPos, switchMax, ImColor(trackColor), radius);
+        if (switchHovered)
+        {
+          cellDrawList->AddRect(
+            cellPos, switchMax, ImColor(::ColorToImVec4(this->FontColor)), radius, 0, 1.f);
+        }
+        cellDrawList->AddCircleFilled(
+          ImVec2(knobX, cellPos.y + radius), knobRadius, ImColor(knobColor));
+      }
+      else if (type == CheatSheetBindingType::NUMERICAL)
+      {
+        // The value acts as a button applying the step of the binding, repeating while held
+        const float valueWidth = ImGui::CalcTextSize(val.c_str()).x;
+        const float valuePad = margin * 0.5f;
+        const ImVec2 valueMin(cellPos.x - valuePad, cellPos.y - valuePad);
+        const ImVec2 valueMax(cellPos.x + valueWidth + valuePad, cellPos.y + lineHeight + valuePad);
+
+        ImGui::SetCursorScreenPos(valueMin);
+        ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
+        clicked = ImGui::InvisibleButton(
+          "##step", ImVec2(valueMax.x - valueMin.x, valueMax.y - valueMin.y));
+        ImGui::PopItemFlag();
+        const bool valueHovered = ImGui::IsItemHovered();
+        if (valueHovered)
+        {
+          cellDrawList->AddRectFilled(
+            valueMin, valueMax, ImColor(F3DStyle::imgui::GetMidColor()), valuePad);
+        }
+
+        ImGui::SetCursorScreenPos(cellPos);
+        ImGui::TextColored(valueHovered ? ::ColorToImVec4(this->FontColor) : valueTextColor, "%s",
+          val.c_str());
+      }
+      else if (type == CheatSheetBindingType::OTHER && val.empty())
+      {
+        // The icon is a button running the binding once
+        const float runPad = margin * 0.5f;
+        const ImVec2 runMin(cellPos.x - runPad, cellPos.y - runPad);
+        const ImVec2 runMax(cellPos.x + runIconWidth + runPad, cellPos.y + lineHeight + runPad);
+
+        ImGui::SetCursorScreenPos(runMin);
+        clicked = ImGui::InvisibleButton("##run", ImVec2(runMax.x - runMin.x, runMax.y - runMin.y));
+        const bool runHovered = ImGui::IsItemHovered();
+        if (runHovered)
+        {
+          cellDrawList->AddRectFilled(
+            runMin, runMax, ImColor(F3DStyle::imgui::GetMidColor()), runPad);
+        }
+
+        ImGui::SetCursorScreenPos(cellPos);
+        ImGui::TextColored(
+          runHovered ? ::ColorToImVec4(this->FontColor) : valueTextColor, "%s", runIcon);
+      }
+      else if (type == CheatSheetBindingType::OTHER)
       {
         ImGui::TextColored(valueTextColor, "%s", val.c_str());
       }
@@ -1133,6 +1269,7 @@ void vtkF3DImguiActor::RenderCheatSheet()
       const float posX = maxCursorPosX - ImGui::CalcTextSize(bind.c_str()).x - ImGui::GetScrollX() -
         ((splittedBinding.size() * 2) - 1) * spacingX;
       ImGui::SetCursorPosX(posX);
+      std::vector<std::pair<ImVec2, ImVec2>> keyRects;
       for (const std::string& key : splittedBinding)
       {
         ImDrawList* drawList = ImGui::GetWindowDrawList();
@@ -1147,6 +1284,7 @@ void vtkF3DImguiActor::RenderCheatSheet()
         drawList->AddRectFilled(
           topBindingCorner, bottomBindingCorner, ImColor(bindingRectColor), 5.f);
         drawList->ChannelsMerge();
+        keyRects.emplace_back(topBindingCorner, bottomBindingCorner);
         if (key != splittedBinding.back())
         {
           ImGui::SameLine();
@@ -1154,6 +1292,34 @@ void vtkF3DImguiActor::RenderCheatSheet()
         }
         ImGui::SameLine();
       }
+
+      // Clicking anywhere on the binding triggers it, with a highlight on hover
+      if (!keyRects.empty())
+      {
+        const ImVec2 bindingMin = keyRects.front().first;
+        const ImVec2 bindingMax = keyRects.back().second;
+        ImGui::SetCursorScreenPos(bindingMin);
+        ImGui::PushItemFlag(
+          ImGuiItemFlags_ButtonRepeat, type == CheatSheetBindingType::NUMERICAL);
+        clicked |= ImGui::InvisibleButton(
+          "##binding", ImVec2(bindingMax.x - bindingMin.x, bindingMax.y - bindingMin.y));
+        ImGui::PopItemFlag();
+        if (ImGui::IsItemHovered())
+        {
+          ImVec4 hoverColor = ::ColorToImVec4(this->FontColor);
+          hoverColor.w = 0.2f;
+          for (const auto& [rectMin, rectMax] : keyRects)
+          {
+            cellDrawList->AddRectFilled(rectMin, rectMax, ImColor(hoverColor), 5.f);
+          }
+        }
+      }
+
+      if (clicked)
+      {
+        triggerBinding(bind);
+      }
+      ImGui::PopID();
     }
 
     ImGui::EndTable();

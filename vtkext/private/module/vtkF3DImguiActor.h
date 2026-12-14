@@ -86,7 +86,7 @@ private:
   /**
    * Render the cheatsheet UI widget
    */
-  void RenderCheatSheet() override;
+  void RenderCheatSheet(vtkOpenGLRenderWindow* renWin) override;
 
   /**
    * Render the fps UI widget

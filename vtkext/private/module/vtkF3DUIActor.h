@@ -339,8 +339,10 @@ protected:
 
   /**
    * Render the cheatsheet UI widget
+   * Clicking on a binding invokes vtkF3DUserEvents::CheatSheetBindingEvent on the interactor
+   * of the provided render window, with the formatted binding as call data.
    */
-  virtual void RenderCheatSheet()
+  virtual void RenderCheatSheet(vtkOpenGLRenderWindow*)
   {
   }
 

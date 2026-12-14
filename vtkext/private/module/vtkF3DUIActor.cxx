@@ -292,7 +292,7 @@ int vtkF3DUIActor::RenderOverlay(vtkViewport* vp)
     }
     if (this->CheatSheetVisible)
     {
-      this->RenderCheatSheet();
+      this->RenderCheatSheet(renWin);
     }
 
     if (this->SceneHierarchyVisible)

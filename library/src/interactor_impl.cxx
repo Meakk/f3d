@@ -123,6 +123,7 @@ public:
     vtkOutputWindow::GetInstance()->AddObserver(vtkF3DUserEvents::ShowEvent, commandCallback);
     vtkOutputWindow::GetInstance()->AddObserver(vtkF3DUserEvents::HideEvent, commandCallback);
     this->VTKInteractor->AddObserver(vtkF3DUserEvents::SceneHierarchyChangedEvent, commandCallback);
+    this->VTKInteractor->AddObserver(vtkF3DUserEvents::CheatSheetBindingEvent, commandCallback);
 
     // Disable standard interactor behavior with timer event
     // in order to be able to interact while animating
@@ -313,6 +314,20 @@ public:
     {
       // Invoked when a node checkbox is toggled in the scene hierarchy
       self->Window.UpdateActorsVisibility();
+    }
+    else if (event == vtkF3DUserEvents::CheatSheetBindingEvent)
+    {
+      // Invoked when a binding is clicked in the cheatsheet, with the formatted binding as data
+      // The binding is buffered as triggering it while the UI is being rendered is not safe
+      const std::string formattedBind = static_cast<const char*>(data);
+      for (const auto& [bind, commands] : self->Bindings)
+      {
+        if (bind.format() == formattedBind)
+        {
+          self->BindingBuffer.push_back(bind);
+          break;
+        }
+      }
     }
 
     self->RenderRequested = true;
@@ -529,12 +544,8 @@ public:
 
     if (commandsIt != this->Bindings.end())
     {
-      // Copy by value: triggerCommand may call initBindings() which clears the Bindings map,
-      // invalidating any references/iterators into it.
-      const BindingCommands binding = commandsIt->second;
-
 #if VTK_VERSION_NUMBER >= VTK_VERSION_CHECK(9, 7, 20260828)
-      const bool shouldTriggerBinding = binding.Repeat || rwi->GetRepeatCount() == 0;
+      const bool shouldTriggerBinding = commandsIt->second.Repeat || rwi->GetRepeatCount() == 0;
 #else
       // Old VTK versions on non-Windows platforms hard coded the repeat count to 1
       // Just trigger the binding as there's no reliable way to evaluate repeat count
@@ -543,38 +554,50 @@ public:
 
       if (shouldTriggerBinding)
       {
-        for (const std::string& command : binding.CommandVector)
-        {
-          std::string commandWithArgs = command;
-          if (!argsString.empty())
-          {
-            commandWithArgs.push_back(' ');
-            commandWithArgs.append(argsString);
-          }
-          try
-          {
-            // XXX: Ignore the boolean return of triggerCommand,
-            // error is already logged by triggerCommand
-            this->Interactor.triggerCommand(commandWithArgs);
-          }
-          catch (const f3d::interactor::command_runtime_exception& ex)
-          {
-            log::error(
-              "Interaction: error running command: \"" + commandWithArgs + "\": " + ex.what());
-          }
-        }
-
-        if (binding.Notify && binding.DocumentationCallback)
-        {
-          // trigger notification
-          auto [desc, value] = binding.DocumentationCallback();
-          this->AddNotification(desc, value, bind.format(), 3.0);
-        }
+        this->RunBinding(bind, commandsIt->second, argsString);
       }
     }
 
     // Always render after interaction
     this->Window.render();
+  }
+
+  //----------------------------------------------------------------------------
+  void RunBinding(
+    const interaction_bind_t& bind, const BindingCommands& bindingRef, const std::string& argsString)
+  {
+    // Copy by value: triggerCommand may call initBindings() which clears the Bindings map,
+    // invalidating any references/iterators into it.
+    const BindingCommands binding = bindingRef;
+    const interaction_bind_t bindCopy = bind;
+
+    for (const std::string& command : binding.CommandVector)
+    {
+      std::string commandWithArgs = command;
+      if (!argsString.empty())
+      {
+        commandWithArgs.push_back(' ');
+        commandWithArgs.append(argsString);
+      }
+      try
+      {
+        // XXX: Ignore the boolean return of triggerCommand,
+        // error is already logged by triggerCommand
+        this->Interactor.triggerCommand(commandWithArgs);
+      }
+      catch (const f3d::interactor::command_runtime_exception& ex)
+      {
+        log::error(
+          "Interaction: error running command: \"" + commandWithArgs + "\": " + ex.what());
+      }
+    }
+
+    if (binding.Notify && binding.DocumentationCallback)
+    {
+      // trigger notification
+      auto [desc, value] = binding.DocumentationCallback();
+      this->AddNotification(desc, value, bindCopy.format(), 3.0);
+    }
   }
 
   //----------------------------------------------------------------------------
@@ -643,6 +666,21 @@ public:
       this->EventLoopUserCallback({ .animationTime = this->Anim.GetCurrentTime() });
     }
 
+    if (!this->BindingBuffer.empty())
+    {
+      // Swap as running a binding may reinitialize bindings or trigger new UI events
+      std::vector<interaction_bind_t> binds;
+      binds.swap(this->BindingBuffer);
+      for (const interaction_bind_t& bind : binds)
+      {
+        const auto it = this->Bindings.find(bind);
+        if (it != this->Bindings.end())
+        {
+          this->RunBinding(it->first, it->second, "");
+        }
+      }
+    }
+
     if (this->CommandBuffer.has_value())
     {
       try
@@ -695,6 +733,7 @@ public:
 
   std::map<std::string, CommandCallbacks> Commands;
   std::optional<std::string> CommandBuffer;
+  std::vector<interaction_bind_t> BindingBuffer;
 
   std::map<interaction_bind_t, BindingCommands> Bindings;
   std::multimap<std::string, interaction_bind_t> GroupedBinds;
